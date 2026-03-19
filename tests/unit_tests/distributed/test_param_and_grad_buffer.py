@@ -11,6 +11,7 @@ import torch
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.distributed.param_and_grad_buffer import partition_buckets
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.transformer import TransformerConfig
 from tests.unit_tests.test_utilities import TestModel, Utils
 
@@ -46,8 +47,21 @@ def get_model_and_buffers(
     # Wrap with DistributedDataParallel, and get underlying buffer.
     # Use dummy TransformerConfig with mostly default values. Avoid divide-by-zero
     # errors for num_attention_heads and num_layers.
+    # Pre-compute parameter layouts for the distributed optimizer.
+    param_layout_map = None
+    if use_distributed_optimizer:
+        all_params = [p for p in model.parameters() if p.requires_grad]
+        param_layout_map = DistributedOptimizer.compute_param_layouts(
+            all_params,
+            bucket_size,
+            parallel_state.get_data_parallel_world_size(),
+            ddp_config,
+        )
     model = DistributedDataParallel(
-        TransformerConfig(num_attention_heads=1, num_layers=1), ddp_config=ddp_config, module=model
+        TransformerConfig(num_attention_heads=1, num_layers=1),
+        ddp_config=ddp_config,
+        module=model,
+        param_layout_map=param_layout_map,
     )
     assert len(model.buffers) == 1
     param_and_grad_buffer = model.buffers[0]
@@ -329,6 +343,8 @@ def test_force_all_reduce_uses_correct_collective(force_all_reduce: bool):
     input_dim = 100
     output_dim = 100
     num_layers = 2
+    # Note: get_model_and_buffers now passes optimizer_class=DistributedOptimizer
+    # when use_distributed_optimizer=True.
     model, param_and_grad_buffer, _ = get_model_and_buffers(
         input_dim=input_dim,
         output_dim=output_dim,
