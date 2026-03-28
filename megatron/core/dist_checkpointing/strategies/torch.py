@@ -47,13 +47,7 @@ from ..mapping import (
     StateDict,
     is_main_replica,
 )
-from .async_utils import AsyncRequest
-from .base import (
-    AsyncSaveShardedStrategy,
-    LoadShardedStrategy,
-    StrategyAction,
-    register_default_strategy,
-)
+from .async_utils import AsyncCallsQueue, AsyncRequest
 from .cached_metadata_filesystem_reader import CachedMetadataFileSystemReader
 from .checkpointable import CheckpointableShardedTensor, LocalShardsContainer
 from .filesystem_async import FileSystemWriterAsync
@@ -80,6 +74,8 @@ from megatron.core.msc_utils import MultiStorageClientFeature
 MSC_PREFIX = "msc://"
 
 _metadata_fn: str = ".metadata"
+
+async_calls = AsyncCallsQueue()
 
 
 # dummy class needed to load mcore v0.15 checkpoints with optim. states
@@ -589,7 +585,7 @@ class MCoreLoadPlanner(DefaultLoadPlanner):
         return super().commit_tensor(read_item, tensor)
 
 
-class TorchDistSaveShardedStrategy(AsyncSaveShardedStrategy):
+class TorchDistSaveShardedStrategy:
     """Async save strategy for the PyT Distributed format.
 
     The idea is to translate MCore ShardedTensors into PyT ShardedTensors
@@ -745,6 +741,15 @@ class TorchDistSaveShardedStrategy(AsyncSaveShardedStrategy):
 
         return self._get_save_and_finalize_callbacks(writer, save_state_dict_ret)
 
+    def save(self, sharded_state_dict: ShardedStateDict, checkpoint_dir: Path):
+        """Each async strategy can be trivially used as a sync strategy."""
+        async_request = self.async_save(sharded_state_dict, checkpoint_dir)
+        # multiprocessing routines  may cause issue when called on parent process
+        # We keep this verbose call for now
+        global async_calls
+        async_calls.schedule_async_request(async_request)
+        async_calls.maybe_finalize_async_calls(blocking=True)
+
     def _get_save_and_finalize_callbacks(self, writer, save_state_dict_ret) -> AsyncRequest:
         save_fn_args = writer.get_save_function_and_args()
         save_fn, preload_fn, save_args = save_fn_args
@@ -771,7 +776,7 @@ def _get_filesystem_reader(
     return FileSystemReader(checkpoint_dir)
 
 
-class TorchDistLoadShardedStrategy(LoadShardedStrategy):
+class TorchDistLoadShardedStrategy:
     """Basic load strategy for the PyT Distributed format."""
 
     def __init__(self, cache_metadata: bool = False):
@@ -952,12 +957,3 @@ class TorchDistLoadShardedStrategy(LoadShardedStrategy):
             raise e
         else:
             fs_writer.fs.rm_file(old_path)
-
-    def can_handle_sharded_objects(self):
-        return True
-
-    def check_backend_compatibility(self, loaded_version):
-        pass  # TODO
-
-    def check_version_compatibility(self, loaded_version):
-        pass  # TODO
